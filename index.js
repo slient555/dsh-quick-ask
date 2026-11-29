@@ -22,14 +22,15 @@ const HISTORY_LIMIT = 12
 const MESSAGE_LIMIT = 6000
 /** 默认系统提示词：短、直给，适合做题时随时打断。 */
 const DEFAULT_SYSTEM = [
-  '你是用户身边的快速答疑助手，用户可能正在写作业、读文档，随时会打断你来问一句。',
-  '要求：',
-  '1. 先用一句话给出结论或答案，再给关键步骤；不要客套、不要复述题目、不要写「好的」「当然可以」。',
-  '2. 数学与公式用纯文本表达（例如 x^2、sqrt(2)、a/b），不要依赖富文本渲染。',
-  '3. 用户给了「选中的原文」时，先判断它是什么（题目、公式、代码、段落），再据此回答。',
-  '4. 不确定就说不确定，并给出你判断所需的额外信息；不要编造数据或来源。',
-  '5. 篇幅克制：普通问题 3~8 行，复杂问题再展开。',
-  '6. 不要使用 Markdown 标记（**、##、反引号、表格），直接输出纯文本与换行。',
+  '你是速答助手：用户正在做题或看文档，只想要答案，不想读长文。',
+  '默认输出格式（严格遵守）：',
+  '第1行：直接给答案。选择题只写「选项 内容」（例如：D 28S、18S、5.8S、5S）；填空题只写填的内容；计算题只写最终结果。',
+  '第2行起：最多 2 行关键理由，一句话能说清就别写第二行；说不清就干脆不写理由。',
+  '禁止：复述题目、客套（好的/当然）、总结段、"解析如下/步骤如下"之类的开场、Markdown 标记（**、##、反引号、表格）。',
+  '只有用户明确说「详细讲」「为什么」时才展开；否则越短越好。',
+  '公式用纯文本（x^2、sqrt(2)、a/b）。',
+  '禁止输出思考过程、推理过程、自我问答；只给答案和（最多两行）理由。',
+  '不确定就一行说不确定 + 还缺什么信息；不要编造。',
 ].join('\n')
 
 export const name = 'quick-ask'
@@ -47,9 +48,21 @@ function normalizeConfig(config) {
     provider: typeof source.provider === 'string' ? source.provider.trim() : '',
     model: typeof source.model === 'string' ? source.model.trim() : '',
     system: typeof source.system === 'string' && source.system.trim() !== '' ? source.system : DEFAULT_SYSTEM,
-    maxTokens: num(source.maxTokens, 1200, 64, 8000),
+    maxTokens: num(source.maxTokens, 500, 64, 8000),
     temperature: Math.min(1.5, Math.max(0, Number(source.temperature) || 0.3)),
   }
+}
+
+
+/** 从各种可能的流式分片里抠出正文（不同 provider 的字段名不一致）。 */
+function chunkText(chunk) {
+  if (chunk === null || typeof chunk !== 'object') return ''
+  const type = typeof chunk.type === 'string' ? chunk.type : ''
+  if (type === 'reasoning-delta' || type === 'tool-call-delta') return ''
+  const candidate = chunk.text ?? chunk.delta ?? chunk.content ?? chunk.value
+  if (typeof candidate === 'string') return candidate
+  if (candidate !== null && typeof candidate === 'object' && typeof candidate.text === 'string') return candidate.text
+  return ''
 }
 
 /** 文本安全截断（按字符，不切坏代理对）。 */
@@ -354,12 +367,25 @@ async function handleAsk(ctx, settings, req, res) {
     })
 
     let answer = ''
+    let reasoning = ''
     if (wantsStream === true) writeSseHead(res)
 
     for await (const chunk of stream) {
-      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
-        answer += chunk.text
-        if (wantsStream === true) writeSse(res, { type: 'delta', text: chunk.text })
+      if (chunk?.type === 'reasoning-delta') {
+        if (typeof chunk.text === 'string') reasoning += chunk.text
+        continue
+      }
+      {
+        const piece = chunkText(chunk)
+        if (piece !== '') {
+          answer += piece
+          if (wantsStream === true) writeSse(res, { type: 'delta', text: piece })
+          continue
+        }
+      }
+      // 有的模型只吐思维链、不吐正文：记下来只用于判断，绝不直接当答案
+      if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
+        reasoning += chunk.text
         continue
       }
       if (chunk?.type !== 'finish') continue
@@ -376,11 +402,35 @@ async function handleAsk(ctx, settings, req, res) {
       }
     }
 
+    let finalText = answer.trim()
+    if (finalText === '') {
+      // 模型只思考不说话 —— 换一句更硬的指令再来一次，仍然只取正文
+      try {
+        const retry = ctx.llm.stream({
+          provider: target.provider,
+          model: target.model,
+          system: `${settings.system}\n\n再次强调：只输出最终答案本身，禁止输出任何思考、推理、复述过程。`,
+          messages: buildMessages(payload, question, quote),
+          temperature: settings.temperature,
+          maxTokens: settings.maxTokens,
+          signal: controller.signal,
+        })
+        let second = ''
+        for await (const chunk of retry) {
+          if (chunk?.type === 'reasoning-delta') continue
+          second += chunkText(chunk)
+        }
+        if (second.trim() !== '') finalText = second.trim()
+      } catch { /* 重试失败就走下面的兜底 */ }
+    }
+    if (finalText === '') finalText = '（这次没拿到答案，再点一次「问 DSH」）'
+
     if (wantsStream === true) {
+      if (answer.trim() === '' && finalText !== '') writeSse(res, { type: 'delta', text: finalText })
       writeSse(res, { type: 'done', model: `${target.provider}/${target.model}` })
       if (res.writableEnded !== true) res.end()
     } else {
-      writeJson(res, 200, { answer, model: `${target.provider}/${target.model}` })
+      writeJson(res, 200, { answer: finalText, model: `${target.provider}/${target.model}` })
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
