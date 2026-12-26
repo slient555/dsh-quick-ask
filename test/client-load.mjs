@@ -60,7 +60,7 @@ await import(pathToFileURL(file).href)
 
 check('调用了 __ModuleLoader__.load', captured.length === 1)
 const spec = captured[0] ?? {}
-check('模块 id 等于包名', spec.id === 'dsh-quick-ask', String(spec.id))
+check('模块 id 等于包名', spec.id === '@slient555/dsh-quick-ask', String(spec.id))
 check('factory 是函数', typeof spec.factory === 'function')
 
 const fakeReact = {
